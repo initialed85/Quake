@@ -1,0 +1,69 @@
+# Build and test check for Quake (woodpecker.dev.initialed85.cc).
+#
+# Two independent artifacts live here and CI covers both:
+#   - WinQuake, the C engine, compiled by `Dockerfile` (ubuntu 24.04 + clang-20 + cmake + libsdl2-dev,
+#     then ./build-native.sh) into the dedicated-server image the `quake` namespace on home-prod runs;
+#   - ws-server, the Go websocket broker (`ws-server/`, go 1.24.5, has its own tests), which is
+#     `Dockerfile.ws-server` -> a golang builder stage -> a scratch image.
+# The wasm path (build-wasm.sh -> emsdk 4.0.20 cloned and installed on first run, then cmake against
+# emscripten) is deliberately not in CI: it downloads a toolchain SDK on every cold run to produce the
+# browser build, and ./test.sh drives that build through a browser, which is an end-to-end game test,
+# not something a build gate should own. Nothing here pushes or rolls anything out either -
+# ./build-and-push-and-rollout.sh does that, against home-prod statefulsets, and CI has no business
+# restarting a prod game server because a commit landed.
+#
+# The engine build runs on ocnus-ci-1's dockerd over TCP (Service docker-ocnus-ci-1:2375 in the
+# woodpecker namespace): a step is a pod with no docker socket of its own, and that daemon's store is
+# the layer cache, so the clang/cmake/SDL2 apt layer stays warm. ocnus-ci-1 rather than beefcake-ci-1,
+# which already carries twelve other workflows.
+#
+# `image: bash` is not used anywhere in this file, and `when: platform` does not appear: on this
+# backend the local-runner shell semantics and the server's always-empty Sys.Platform are both traps
+# that produce a green run which ran nothing.
+
+steps:
+  - name: test-ws-server
+    image: docker.io/library/golang:1.26
+    commands:
+      - go version
+      # the tests are in the module, not the repo root, so cd is the whole difference between running
+      # them and going green with zero tests
+      - cd ws-server
+      - go mod download
+      - test -z "$(gofmt -l .)" || { gofmt -l .; echo "FATAL gofmt - commit the output of gofmt -w ."; exit 1; }
+      - go vet ./...
+      - go test -v -count=1 ./...
+
+  - name: build-engine-image
+    image: docker.io/library/docker:cli
+    privileged: true
+    depends_on: [test-ws-server]
+    environment:
+      DOCKER_HOST: tcp://docker-ocnus-ci-1:2375
+    commands:
+      - docker info --format 'daemon={{.Name}}'
+      # --pull because a base layer moving is exactly the failure this catches on a repo that only
+      # changes a few times a year
+      - docker build --pull --platform=linux/amd64 -t initialed85/quake-engine:ci-$CI_COMMIT_SHA -f Dockerfile ./
+      # the image's ENTRYPOINT is the dedicated server, so the probe has to replace it: without
+      # --entrypoint this line starts a Quake dedicated server instead of looking at the binary
+      - docker run --rm --entrypoint sh initialed85/quake-engine:ci-$CI_COMMIT_SHA -c 'ls -l /srv/WinQuake/build-linux/Quake && file /srv/WinQuake/build-linux/Quake'
+
+  - name: build-ws-server-image
+    image: docker.io/library/docker:cli
+    privileged: true
+    depends_on: [test-ws-server]
+    environment:
+      DOCKER_HOST: tcp://docker-ocnus-ci-1:2375
+    commands:
+      - docker build --pull --platform=linux/amd64 -t initialed85/quake-ws-server:ci-$CI_COMMIT_SHA -f Dockerfile.ws-server ./
+      # FROM scratch: there is no shell to probe and no command to run, so what CI can honestly assert
+      # is that the builder stage produced a binary and the final image carries it as the entrypoint
+      - docker inspect --format 'entrypoint={{.Config.Entrypoint}} workdir={{.Config.WorkingDir}}' initialed85/quake-ws-server:ci-$CI_COMMIT_SHA
+      - docker history --format '{{.Size}}  {{.CreatedBy}}' initialed85/quake-ws-server:ci-$CI_COMMIT_SHA | head -4
+      - docker images --format '{{.Repository}}:{{.Tag}}  {{.Size}}' | grep initialed85/quake
+
+when:
+  - event:
+      - push
+      - pull_request
