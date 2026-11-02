@@ -46,8 +46,14 @@ steps:
       # changes a few times a year
       - docker build --pull --platform=linux/amd64 -t initialed85/quake-engine:ci-$CI_COMMIT_SHA -f Dockerfile ./
       # the image's ENTRYPOINT is the dedicated server, so the probe has to replace it: without
-      # --entrypoint this line starts a Quake dedicated server instead of looking at the binary
-      - docker run --rm --entrypoint sh initialed85/quake-engine:ci-$CI_COMMIT_SHA -c 'ls -l /srv/WinQuake/build-linux/Quake && file /srv/WinQuake/build-linux/Quake'
+      # --entrypoint this line starts a Quake dedicated server instead of looking at the binary.
+      # `file` is not installed in the image (ubuntu 24.04 + clang/cmake/SDL2 does not pull it) and
+      # installing it to inspect a binary is silly, so read the ELF header with coreutils, which is
+      # always there: bytes 0-3 are 7f 45 4c 46 (ELF), byte 5 is the class (02 = 64-bit) and bytes 18-19
+      # are the machine in little-endian (3e 00 = EM_X86_64). That is the whole reason the build is
+      # pinned to --platform=linux/amd64: an image that quietly produced an arm64 binary would show up
+      # here instead of at the first deploy.
+      - docker run --rm --entrypoint sh initialed85/quake-engine:ci-$CI_COMMIT_SHA -c 'ls -l /srv/WinQuake/build-linux/Quake && head -c 20 /srv/WinQuake/build-linux/Quake | od -An -tx1'
 
   - name: build-ws-server-image
     image: docker.io/library/docker:cli
